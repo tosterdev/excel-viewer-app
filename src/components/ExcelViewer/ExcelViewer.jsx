@@ -2,7 +2,19 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import TableRenderer from './TableRenderer';
 import ScrollContainer from 'react-indiana-drag-scroll';
 import s from './ExcelViewer.module.css';
-import ParserWorker from '../../utils/excelParser.worker.js?worker';
+import { parseExcelBuffer } from '../../utils/excelParser.js';
+
+const createWorker = () => {
+    if (import.meta.env?.DEV) return null;
+    try {
+        return new Worker(
+            new URL('../../utils/excelParser.worker.js', import.meta.url),
+            { type: 'module' }
+        );
+    } catch {
+        return null;
+    }
+};
 
 const ExcelViewer = ({
     src,
@@ -71,64 +83,79 @@ const ExcelViewer = ({
 
                 if (abortController.signal.aborted) return;
 
-                const worker = new ParserWorker();
-                workerRef.current = worker;
-                const tWorkerStart = performance.now();
-
-                worker.onmessage = (e) => {
-                    const tWorkerEnd = performance.now();
-                    console.log(`[ExcelViewer] Worker парсинг: ${(tWorkerEnd - tWorkerStart).toFixed(0)}ms`);
-
+                const handleParsedData = (parsedData) => {
                     clearTimeout(timerId);
-                    workerRef.current = null;
                     if (abortController.signal.aborted) return;
 
-                    if (e.data.success) {
-                        const parsedData = e.data.data;
-                        const rows = parsedData?.rows?.length || 0;
-                        const cols = parsedData?.rows?.[0]?.cells?.length || 0;
-                        const { totalRows, totalCols } = parsedData;
-                        const trimmed = rows < totalRows || cols < totalCols;
-                        console.log(`[ExcelViewer] Данные: ${rows}/${totalRows} строк × ${cols}/${totalCols} колонок${trimmed ? ' (обрезано)' : ''}`);
+                    const rows = parsedData?.rows?.length || 0;
+                    const cols = parsedData?.rows?.[0]?.cells?.length || 0;
+                    const { totalRows, totalCols } = parsedData;
+                    const trimmed = rows < totalRows || cols < totalCols;
+                    console.log(`[ExcelViewer] Данные: ${rows}/${totalRows} строк × ${cols}/${totalCols} колонок${trimmed ? ' (обрезано)' : ''}`);
 
-                        const tRenderStart = performance.now();
-                        setTableData(parsedData);
+                    const tRenderStart = performance.now();
+                    setTableData(parsedData);
+                    requestAnimationFrame(() => {
                         requestAnimationFrame(() => {
-                            requestAnimationFrame(() => {
-                                console.log(`[ExcelViewer] Рендер таблицы: ${(performance.now() - tRenderStart).toFixed(0)}ms`);
-                                console.log(`[ExcelViewer] Итого от начала: ${(performance.now() - t0).toFixed(0)}ms`);
-                            });
+                            console.log(`[ExcelViewer] Рендер таблицы: ${(performance.now() - tRenderStart).toFixed(0)}ms`);
+                            console.log(`[ExcelViewer] Итого от начала: ${(performance.now() - t0).toFixed(0)}ms`);
                         });
+                    });
 
-                        if (typeof onFilledRowsChangeRef.current === 'function' && parsedData?.rows) {
-                            let filledCount = 0;
-                            for (let i = 2; i < parsedData.rows.length; i++) {
-                                const cell = parsedData.rows[i]?.cells?.[1];
-                                if (cell && cell.value !== undefined && cell.value !== null && String(cell.value).trim() !== '') {
-                                    filledCount++;
-                                }
+                    if (typeof onFilledRowsChangeRef.current === 'function' && parsedData?.rows) {
+                        let filledCount = 0;
+                        for (let i = 2; i < parsedData.rows.length; i++) {
+                            const cell = parsedData.rows[i]?.cells?.[1];
+                            if (cell && cell.value !== undefined && cell.value !== null && String(cell.value).trim() !== '') {
+                                filledCount++;
                             }
-                            onFilledRowsChangeRef.current(filledCount);
                         }
-                    } else {
-                        setError(e.data.error);
-                        onErrorRef.current?.(e.data.error);
+                        onFilledRowsChangeRef.current(filledCount);
                     }
-                    worker.terminate();
                 };
 
-                worker.onerror = (err) => {
-                    console.error('[ExcelViewer] Worker ошибка:', err);
-                    clearTimeout(timerId);
-                    workerRef.current = null;
-                    if (abortController.signal.aborted) return;
-                    const message = err?.message || 'Ошибка в Web Worker';
-                    setError(message);
-                    onErrorRef.current?.(message);
-                    worker.terminate();
-                };
+                const worker = createWorker();
 
-                worker.postMessage({ arrayBuffer, maxRows, maxCols }, [arrayBuffer]);
+                if (worker) {
+                    console.log('[ExcelViewer] Парсинг в Web Worker');
+                    workerRef.current = worker;
+                    const tWorkerStart = performance.now();
+
+                    worker.onmessage = (e) => {
+                        console.log(`[ExcelViewer] Worker парсинг: ${(performance.now() - tWorkerStart).toFixed(0)}ms`);
+                        workerRef.current = null;
+                        if (e.data.success) {
+                            handleParsedData(e.data.data);
+                        } else {
+                            clearTimeout(timerId);
+                            setError(e.data.error);
+                            onErrorRef.current?.(e.data.error);
+                        }
+                        worker.terminate();
+                    };
+
+                    worker.onerror = (err) => {
+                        console.error('[ExcelViewer] Worker ошибка, fallback на main thread:', err);
+                        workerRef.current = null;
+                        worker.terminate();
+                        parseExcelBuffer(arrayBuffer, maxRows, maxCols)
+                            .then(handleParsedData)
+                            .catch((fallbackErr) => {
+                                clearTimeout(timerId);
+                                const message = fallbackErr?.message || 'Ошибка парсинга Excel';
+                                setError(message);
+                                onErrorRef.current?.(message);
+                            });
+                    };
+
+                    worker.postMessage({ arrayBuffer, maxRows, maxCols });
+                } else {
+                    console.log('[ExcelViewer] Парсинг в main thread (Worker недоступен)');
+                    const tParseStart = performance.now();
+                    const parsedData = await parseExcelBuffer(arrayBuffer, maxRows, maxCols);
+                    console.log(`[ExcelViewer] Main thread парсинг: ${(performance.now() - tParseStart).toFixed(0)}ms`);
+                    handleParsedData(parsedData);
+                }
 
             } catch (err) {
                 clearTimeout(timerId);
