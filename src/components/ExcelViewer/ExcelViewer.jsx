@@ -101,15 +101,13 @@ const ExcelViewer = ({
                         });
 
                         if (typeof onFilledRowsChangeRef.current === 'function' && parsedData?.rows) {
-                            const filledCount = parsedData.rows.reduce((acc, row, index) => {
-                                if (index === 0 || !row?.cells) return acc;
-                                const hasValue = row.cells.some((cell) => {
-                                    if (!cell) return false;
-                                    const v = cell.value;
-                                    return v !== undefined && v !== null && String(v).trim() !== '';
-                                });
-                                return hasValue ? acc + 1 : acc;
-                            }, 0);
+                            let filledCount = 0;
+                            for (let i = 2; i < parsedData.rows.length; i++) {
+                                const cell = parsedData.rows[i]?.cells?.[1];
+                                if (cell && cell.value !== undefined && cell.value !== null && String(cell.value).trim() !== '') {
+                                    filledCount++;
+                                }
+                            }
                             onFilledRowsChangeRef.current(filledCount);
                         }
                     } else {
