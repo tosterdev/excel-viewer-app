@@ -1,8 +1,7 @@
 import ExcelJS from 'exceljs';
 
-// Коэффициенты пересчета
-const COL_WIDTH_FACTOR = 8; // Примерный перевод из единиц Excel в px
-const ROW_HEIGHT_FACTOR = 1.33; // Перевод из pt в px
+const COL_WIDTH_FACTOR = 8;
+const ROW_HEIGHT_FACTOR = 1.33;
 
 const argbToHex = (colorObj) => {
     if (!colorObj) return null;
@@ -15,19 +14,38 @@ const argbToHex = (colorObj) => {
     return hex.length === 8 ? '#' + hex.substring(2) : (hex.startsWith('#') ? hex : '#' + hex);
 };
 
-
-export const parseExcelFile = async (file) => {
-    const arrayBuffer = await file.arrayBuffer();
+const parseArrayBuffer = async (arrayBuffer, maxRows = 0, maxCols = 0) => {
+    const t0 = performance.now();
     const workbook = new ExcelJS.Workbook();
     await workbook.xlsx.load(arrayBuffer);
+    
+    console.log(`[Worker] xlsx.load: ${(performance.now() - t0).toFixed(0)}ms`);
 
-    const worksheet = workbook.getWorksheet(1);
+    const worksheet = workbook.worksheets[0] || workbook.getWorksheet(1);
+    if (!worksheet) {
+        throw new Error('Файл не содержит ни одного листа');
+    }
+
+    const totalRows = worksheet.rowCount;
+    const totalCols = worksheet.columnCount;
+    const effectiveRows = maxRows > 0 ? Math.min(maxRows, totalRows) : totalRows;
+    const effectiveCols = maxCols > 0 ? Math.min(maxCols, totalCols) : totalCols;
+
+    const t1 = performance.now();
     const resultRows = [];
-
     const colWidths = [];
-    for (let i = 1; i <= worksheet.columnCount; i++) {
+    
+    for (let i = 1; i <= effectiveCols; i++) {
         const excelWidth = worksheet.getColumn(i).width || 10;
         colWidths.push(excelWidth * COL_WIDTH_FACTOR);
+    }
+
+    const mergeMap = new Map();
+    if (worksheet._merges) {
+        for (const m of Object.values(worksheet._merges)) {
+            const key = `${m.top},${m.left}`;
+            mergeMap.set(key, m);
+        }
     }
 
     const view = worksheet.views?.[0];
@@ -35,26 +53,21 @@ export const parseExcelFile = async (file) => {
     const frozenCols = (view?.state === 'frozen' ? view.xSplit : 0) || 0;
 
     worksheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
+        if (rowNumber > effectiveRows) return;
+
         const rowHeight = (row.height || 15) * ROW_HEIGHT_FACTOR;
+        const rowData = { id: rowNumber, height: rowHeight, cells: [] };
 
-        const rowData = {
-            id: rowNumber,
-            height: rowHeight,
-            cells: []
-        };
-
-        for (let i = 1; i <= worksheet.columnCount; i++) {
+        for (let i = 1; i <= effectiveCols; i++) {
             const cell = row.getCell(i);
             const isMaster = cell.address === cell.master.address;
 
             let rowSpan = 1, colSpan = 1;
             if (isMaster && cell.isMerged) {
-                const mergeRange = worksheet._merges ? Object.values(worksheet._merges).find(m =>
-                    cell.row >= m.top && cell.row <= m.bottom && cell.col >= m.left && cell.col <= m.right
-                ) : null;
+                const mergeRange = mergeMap.get(`${cell.row},${cell.col}`);
                 if (mergeRange) {
-                    rowSpan = mergeRange.bottom - mergeRange.top + 1;
-                    colSpan = mergeRange.right - mergeRange.left + 1;
+                    rowSpan = Math.min(mergeRange.bottom, effectiveRows) - mergeRange.top + 1;
+                    colSpan = Math.min(mergeRange.right, effectiveCols) - mergeRange.left + 1;
                 }
             }
 
@@ -89,5 +102,25 @@ export const parseExcelFile = async (file) => {
         }
         resultRows.push(rowData);
     });
-    return { rows: resultRows, frozenRows, frozenCols };
+
+    console.log(`[Worker] Обход строк: ${(performance.now() - t1).toFixed(0)}ms, строк: ${resultRows.length}/${totalRows}, колонок: ${effectiveCols}/${totalCols}`);
+    console.log(`[Worker] Итого парсинг: ${(performance.now() - t0).toFixed(0)}ms`);
+    
+    return { 
+        rows: resultRows, 
+        frozenRows, 
+        frozenCols,
+        totalRows,
+        totalCols 
+    };
 };
+
+self.addEventListener('message', async (e) => {
+    try {
+        const { arrayBuffer, maxRows, maxCols } = e.data;
+        const result = await parseArrayBuffer(arrayBuffer, maxRows, maxCols);
+        self.postMessage({ success: true, data: result });
+    } catch (err) {
+        self.postMessage({ success: false, error: err.message || 'Ошибка парсинга Excel' });
+    }
+});
